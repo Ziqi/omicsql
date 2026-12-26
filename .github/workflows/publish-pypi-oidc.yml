@@ -1,0 +1,71 @@
+name: Publish omicsql to PyPI (OIDC Trusted Publisher · PEP 740)
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build & verify bare + [duckdb] distributions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify bare zero-dependency install (no duckdb/pyarrow)
+        run: |
+          python -m venv .venv-bare
+          .venv-bare/bin/python -m pip install --upgrade pip
+          .venv-bare/bin/python -m pip install . pytest
+          .venv-bare/bin/python -c "import importlib.util, sys, omicsql; assert omicsql.__version__ == '0.2.0'; assert importlib.util.find_spec('duckdb') is None; assert 'duckdb' not in sys.modules"
+          PYTHONDONTWRITEBYTECODE=1 .venv-bare/bin/pytest -q -p no:cacheprovider --assert=plain tests
+          rm -rf .venv-bare
+
+      - name: Verify full [duckdb,dev] install and build distributions
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m pip install ".[duckdb,dev]"
+          ruff check src tests scripts
+          PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider --assert=plain tests
+          python -m build --outdir dist/
+          twine check dist/*
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: omicsql-dists
+          path: dist/
+
+  publish-pypi:
+    name: Publish to PyPI via OIDC Trusted Publishing (PEP 740)
+    if: github.event_name == 'release' && github.event.action == 'published'
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/omicsql
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: omicsql-dists
+          path: dist/
+
+      - name: Publish package with PEP 740 digital attestations
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+          attestations: true

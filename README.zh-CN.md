@@ -1,0 +1,80 @@
+# omicsql
+
+[English](README.md) | 简体中文
+
+零第三方依赖的 Python 生信数据校验库（覆盖 VCF、BED、HGVS、参考基因组版本与 FASTQ），附带可选的 DuckDB/PyArrow 流式 VCF SQL 读取器。
+
+## 安装
+
+```bash
+pip install omicsql
+pip install "omicsql[duckdb]"
+```
+
+## 快速示例
+
+核心 Python 接口（仅用 Python 标准库，无需安装 `duckdb` 或 `pyarrow`）：
+
+```python
+from omicsql import (
+    fingerprint_genome_build,
+    normalize_vcf_variant,
+    verify_vcf_bed_alignment,
+    verify_vcf_hgvs_equivalence,
+)
+
+assert not verify_vcf_bed_alignment("chr17", 100, "A", "G", bed_chrom="chr17", bed_start=100, bed_end=101).ok
+norm, rep = normalize_vcf_variant("chr1", 8, "CAC", "C", "GGGCACACACAGT")
+assert rep.ok and (norm.pos, norm.ref, norm.alt) == (3, "GCA", "G")
+assert verify_vcf_hgvs_equivalence(1, "CA", "C", "g.5del", "CAAAAT").ok
+assert not fingerprint_genome_build({"chr1": 249250621}, expected_build="GRCh38").ok
+```
+
+命令行接口（输出规范 JSON，通过返回 `0`，失败返回 `1`）：
+
+```bash
+omicsql coord --vcf-chrom chr17 --vcf-pos 100 --vcf-ref A --vcf-alt G --bed-chrom chr17 --bed-start 99 --bed-end 100
+omicsql hgvs g.5del --ref-seq CAAAAT --vcf-pos 1 --vcf-ref CA --vcf-alt C
+omicsql norm --chrom chr1 --pos 8 --ref CAC --alt C --ref-seq GGGCACACACAGT
+```
+
+可选 DuckDB SQL 扫描器（需安装 `pip install "omicsql[duckdb]"`）：
+
+```python
+import tempfile
+from pathlib import Path
+import duckdb
+from omicsql import generate_synthetic_grch38_vcf
+from omicsql.duckdb import register_vcf
+
+with tempfile.TemporaryDirectory() as tmp:
+    vcf_gz = generate_synthetic_grch38_vcf(Path(tmp) / "sample.vcf.gz", num_variants=100)
+    con = duckdb.connect()
+    register_vcf(con, vcf_gz, view_name="variants")
+    rows = con.sql(
+        "SELECT chrom, COUNT(*) AS n FROM variants WHERE filter = 'PASS' AND info.DP >= 30 GROUP BY chrom ORDER BY chrom"
+    ).fetchall()
+    assert sum(n for _, n in rows) > 0
+```
+
+## 支持范围与工程边界
+
+核心功能：
+
+- `omicsql.coordinates`：VCF（1-based 闭区间）与 BED（0-based 半开区间）互转及对齐校验，支持 `full_ref` / `minimal_affected`、端粒 `POS=0` 符号等位基因、染色体前缀差异（`chr1` 与 `1`）及 `+-1` 偏移诊断。
+- `omicsql.vcf_norm`：Tan, Abecasis & Kang (2015) Algorithm 1 左对齐与精简归一化，以及多等位拆分时的 `Number=A/R/G` INFO 长度校验和二倍体基因型投影。
+- `omicsql.hgvs`：`g.`、`c.`、`n.`、`m.` 语法检查、3' 右移归一化、串联重复（`ins` 转 `dup`）及左对齐 VCF 与右对齐 HGVS 的单倍型等价校验。
+- `omicsql.genome_build`：依据 VCF `##contig` 主染色体长度识别 GRCh37/hg19 与 GRCh38，拦截混合参考版本的表头、版本不匹配及 UCSC `hg19` 线粒体 `16571 bp` 与 rCRS `16569 bp` 差异。
+- `omicsql.fastq`：流式校验 `.fastq` / `.fastq.gz` 四行结构、依据 ASCII 边界判别 Phred+33 / Phred+64 / Solexa+64 编码及 Q20/Q30 质量阈值校验（内置 `FastqQcPolicy.clinical_illumina()`，`min_q30_ratio=0.85`）。
+- `omicsql.duckdb`（`[duckdb]` 扩展）：按 `2,048` 行 Arrow `RecordBatchReader` 批次流式读取 `.vcf` / `.vcf.gz` 到 DuckDB，支持带类型的 `INFO` 结构体与样本 `FORMAT` 映射（Apple Silicon 上运行 `scripts/bench_1m_grch38.py`，100 万条合成 GRCh38 变异吞吐约 `207k vars/sec`）。
+
+限制与非目标：
+
+- 核心包无第三方运行时依赖（`dependencies = []`），导入顶层模块时不会加载 `duckdb` 或 `pyarrow`。
+- 不内置参考基因组序列、转录本外显子模型或外部变异数据库。`c.` 编码区 HGVS 仅做语法校验；在缺少外部转录本参考模型时，`are_hgvs_equivalent()` 与 `verify_vcf_hgvs_equivalence()` 对 `c.` 坐标返回 `ok=False`。
+- 版本指纹仅覆盖人类主染色体（`GRCh37`/`hg19` 与 `GRCh38`），不提供跨版本坐标转换（liftover）或非人类物种长度表。
+- `v0.2.0` 仅包含 Python/PyArrow 流式 SQL 读取器，不包含 C++ DuckDB 扩展。
+
+## 许可证
+
+Apache-2.0，见 [LICENSE](LICENSE)。

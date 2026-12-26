@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use omicsql in research or pipelines, please cite this software."
+type: software
+title: "omicsql: Zero-dependency VCF, BED, HGVS, and FASTQ validator with optional DuckDB SQL reader"
+version: "0.2.0"
+date-released: "2026-12-27"
+license: Apache-2.0
+repository-code: "https://github.com/Ziqi/omicsql"
+url: "https://github.com/Ziqi/omicsql"
+authors:
+  - alias: Ziqi
+    name: Ziqi
+keywords:
+  - bioinformatics
+  - genomics
+  - vcf
+  - bed
+  - hgvs
+  - fastq
+  - phred
+  - duckdb
+  - pyarrow
+  - grch38
+abstract: >-
+  A zero-dependency Python standard-library validator for VCF/BED coordinate
+  alignment, Tan et al. (2015) VCF left-alignment and multi-allelic Number=A/R/G
+  decomposition, HGVS DNA syntax and 3'-rule equivalence, GRCh37/GRCh38 contig
+  fingerprinting, and streaming FASTQ Phred+33/Phred+64 Q30 checks, paired with
+  an optional DuckDB/PyArrow SQL reader for VCF and VCF.GZ files.

@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bare-zero-dependency:
+    name: Bare Zero-Dependency Core (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install core package only (no duckdb, no pyarrow)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pytest
+
+      - name: Verify zero-dependency import and CLI without duckdb/pyarrow
+        run: |
+          python -c "
+          import importlib.util, sys, omicsql
+          assert omicsql.__version__ == '0.2.0'
+          assert importlib.util.find_spec('duckdb') is None, 'duckdb must not be installed in bare env'
+          assert importlib.util.find_spec('pyarrow') is None, 'pyarrow must not be installed in bare env'
+          assert 'duckdb' not in sys.modules
+          assert 'pyarrow' not in sys.modules
+          "
+          omicsql --help > /dev/null
+
+      - name: Run bare test suite
+        run: PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider --assert=plain tests
+
+  full-duckdb-extra:
+    name: Full Suite with [duckdb,dev] (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install package with duckdb and dev extras
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[duckdb,dev]" build twine
+
+      - name: Lint with ruff
+        run: ruff check src tests scripts
+
+      - name: Run full test suite (all core + DuckDB/Arrow tests)
+        run: PYTHONDONTWRITEBYTECODE=1 pytest -q -p no:cacheprovider --assert=plain tests
+
+      - name: Build and verify distributions
+        run: |
+          python -m build --outdir dist/
+          twine check dist/*
