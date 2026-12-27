@@ -7,6 +7,7 @@ import gzip
 import sys
 from pathlib import Path
 
+from omicsql import __version__
 from omicsql.coordinates import verify_vcf_bed_alignment
 from omicsql.fastq import FastqQcPolicy, audit_fastq_file
 from omicsql.genome_build import fingerprint_genome_build, parse_vcf_contig_lengths
@@ -19,7 +20,9 @@ def build_parser() -> argparse.ArgumentParser:
         prog="omicsql",
         description="VCF, BED, HGVS, assembly build, and FASTQ validator.",
     )
+    parser.add_argument("-V", "--version", action="version", version=f"omicsql {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("version", help="Print omicsql version")
 
     p_coord = sub.add_parser("coord", help="Verify VCF (1-based) vs BED (0-based half-open) alignment")
     p_coord.add_argument("--vcf-chrom", required=True)
@@ -82,6 +85,9 @@ def _read_vcf_header_lines(path: Path) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "version":
+        print(f"omicsql {__version__}")
+        return 0
     if args.command == "coord":
         report = verify_vcf_bed_alignment(
             args.vcf_chrom,

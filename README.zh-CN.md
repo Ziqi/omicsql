@@ -1,8 +1,24 @@
-# omicsql
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ziqi/omicsql/main/assets/omicsql-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Ziqi/omicsql/main/assets/omicsql-light.svg" />
+    <img alt="omicsql" src="https://raw.githubusercontent.com/Ziqi/omicsql/main/assets/omicsql-light.svg" width="360" />
+  </picture>
+</p>
 
-[English](README.md) | 简体中文
+<p align="center">
+  零第三方依赖的 Python 生信数据校验库（覆盖 VCF、BED、HGVS、参考基因组版本与 FASTQ），附带可选的 DuckDB/PyArrow 流式 VCF SQL 读取器。
+</p>
 
-零第三方依赖的 Python 生信数据校验库（覆盖 VCF、BED、HGVS、参考基因组版本与 FASTQ），附带可选的 DuckDB/PyArrow 流式 VCF SQL 读取器。
+<p align="center">
+  <a href="https://github.com/Ziqi/omicsql/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0F172A?style=flat-square" /></a>
+  <a href="https://pypi.org/project/omicsql/"><img alt="PyPI" src="https://img.shields.io/badge/pypi-omicsql-0F172A?style=flat-square" /></a>
+  <img alt="Dependencies: 0 stdlib core" src="https://img.shields.io/badge/dependencies-0%20stdlib%20core-0F766E?style=flat-square" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/Ziqi/omicsql/blob/main/README.md">English</a> · 简体中文 · <a href="https://github.com/Ziqi/omicsql/blob/main/SECURITY.md">安全策略</a>
+</p>
 
 ## 安装
 
@@ -28,6 +44,7 @@ norm, rep = normalize_vcf_variant("chr1", 8, "CAC", "C", "GGGCACACACAGT")
 assert rep.ok and (norm.pos, norm.ref, norm.alt) == (3, "GCA", "G")
 assert verify_vcf_hgvs_equivalence(1, "CA", "C", "g.5del", "CAAAAT").ok
 assert not fingerprint_genome_build({"chr1": 249250621}, expected_build="GRCh38").ok
+print(f"{norm.chrom}:{norm.pos} {norm.ref}>{norm.alt}")  # chr1:3 GCA>G
 ```
 
 命令行接口（输出规范 JSON，通过返回 `0`，失败返回 `1`）：
@@ -73,8 +90,20 @@ with tempfile.TemporaryDirectory() as tmp:
 - 核心包无第三方运行时依赖（`dependencies = []`），导入顶层模块时不会加载 `duckdb` 或 `pyarrow`。
 - 不内置参考基因组序列、转录本外显子模型或外部变异数据库。`c.` 编码区 HGVS 仅做语法校验；在缺少外部转录本参考模型时，`are_hgvs_equivalent()` 与 `verify_vcf_hgvs_equivalence()` 对 `c.` 坐标返回 `ok=False`。
 - 版本指纹仅覆盖人类主染色体（`GRCh37`/`hg19` 与 `GRCh38`），不提供跨版本坐标转换（liftover）或非人类物种长度表。
-- `v0.2.0` 仅包含 Python/PyArrow 流式 SQL 读取器，不包含 C++ DuckDB 扩展。
+- `v0.2.1` 仅包含 Python/PyArrow 流式 SQL 读取器，不包含 C++ DuckDB 扩展。
+
+## 学术引用
+
+```bibtex
+@software{xiao2026omicsql,
+  author  = {Xiao, Ziqi},
+  title   = {omicsql: Zero-dependency VCF, BED, HGVS, and FASTQ validator with optional DuckDB SQL reader},
+  version = {0.2.1},
+  year    = {2026},
+  url     = {https://github.com/Ziqi/omicsql}
+}
+```
 
 ## 许可证
 
-Apache-2.0，见 [LICENSE](LICENSE)。
+Apache-2.0，见 [LICENSE](https://github.com/Ziqi/omicsql/blob/main/LICENSE)。

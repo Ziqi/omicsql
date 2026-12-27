@@ -1,8 +1,24 @@
-# omicsql
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ziqi/omicsql/main/assets/omicsql-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Ziqi/omicsql/main/assets/omicsql-light.svg" />
+    <img alt="omicsql" src="https://raw.githubusercontent.com/Ziqi/omicsql/main/assets/omicsql-light.svg" width="360" />
+  </picture>
+</p>
 
-English | [简体中文](README.zh-CN.md)
+<p align="center">
+  Zero-dependency VCF, BED, HGVS, assembly build, and FASTQ validator for Python, with an optional DuckDB/PyArrow SQL reader for VCF and VCF.GZ files.
+</p>
 
-Zero-dependency VCF, BED, HGVS, assembly build, and FASTQ validator for Python, with an optional DuckDB/PyArrow SQL reader for VCF and VCF.GZ files.
+<p align="center">
+  <a href="https://github.com/Ziqi/omicsql/blob/main/LICENSE"><img alt="License: Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-0F172A?style=flat-square" /></a>
+  <a href="https://pypi.org/project/omicsql/"><img alt="PyPI" src="https://img.shields.io/badge/pypi-omicsql-0F172A?style=flat-square" /></a>
+  <img alt="Dependencies: 0 stdlib core" src="https://img.shields.io/badge/dependencies-0%20stdlib%20core-0F766E?style=flat-square" />
+</p>
+
+<p align="center">
+  English · <a href="https://github.com/Ziqi/omicsql/blob/main/README.zh-CN.md">简体中文</a> · <a href="https://github.com/Ziqi/omicsql/blob/main/SECURITY.md">Security</a>
+</p>
 
 ## Install
 
@@ -28,6 +44,7 @@ norm, rep = normalize_vcf_variant("chr1", 8, "CAC", "C", "GGGCACACACAGT")
 assert rep.ok and (norm.pos, norm.ref, norm.alt) == (3, "GCA", "G")
 assert verify_vcf_hgvs_equivalence(1, "CA", "C", "g.5del", "CAAAAT").ok
 assert not fingerprint_genome_build({"chr1": 249250621}, expected_build="GRCh38").ok
+print(f"{norm.chrom}:{norm.pos} {norm.ref}>{norm.alt}")  # chr1:3 GCA>G
 ```
 
 CLI (prints canonical JSON, exits `0` on pass and `1` on failure):
@@ -73,8 +90,20 @@ Hard boundaries:
 - The core package has `dependencies = []` and never imports `duckdb` or `pyarrow` at top level.
 - No bundled reference genomes, transcript exon models, or external variant databases. Coding `c.` expressions are syntax-checked only; `are_hgvs_equivalent()` and `verify_vcf_hgvs_equivalence()` return `ok=False` for `c.` coordinates because projecting coding coordinates requires an external transcript reference.
 - Assembly fingerprinting covers human primary contigs (`GRCh37`/`hg19` and `GRCh38`) only; it does not perform coordinate liftover or cover non-human builds.
-- Version `0.2.0` ships the Python/PyArrow streaming reader only (no C++ DuckDB extension).
+- Version `0.2.1` ships the Python/PyArrow streaming reader only (no C++ DuckDB extension).
+
+## Citation
+
+```bibtex
+@software{xiao2026omicsql,
+  author  = {Xiao, Ziqi},
+  title   = {omicsql: Zero-dependency VCF, BED, HGVS, and FASTQ validator with optional DuckDB SQL reader},
+  version = {0.2.1},
+  year    = {2026},
+  url     = {https://github.com/Ziqi/omicsql}
+}
+```
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/Ziqi/omicsql/blob/main/LICENSE).

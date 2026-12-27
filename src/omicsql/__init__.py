@@ -64,7 +64,7 @@ from omicsql.vcf_norm import (
     normalize_vcf_variant,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 _OPTIONAL_DUCKDB_EXPORTS = frozenset(
     {
