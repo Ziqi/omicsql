@@ -117,6 +117,27 @@ def test_cli_coord_hgvs_and_fastq(tmp_path: Path, capsys) -> None:
     out_build = json.loads(capsys.readouterr().out)
     assert "GENOME_BUILD_MISMATCH" in out_build["error_codes"]
 
+    vcf_sb = tmp_path / "strand_bias.vcf"
+    vcf_sb.write_text(
+        "\n".join(
+            [
+                "##fileformat=VCFv4.3",
+                '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
+                '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="AD">',
+                '##FORMAT=<ID=SB,Number=4,Type=Integer,Description="SB">',
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1",
+                "chr17\t100\t.\tG\tT\t99\tPASS\t.\tDP:AD:SB\t150:120,30:60,60,30,0",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    rc_vqc = main(["vcf-qc", str(vcf_sb), "--preset", "somatic"])
+    assert rc_vqc == 1
+    out_vqc = json.loads(capsys.readouterr().out)
+    assert "VCF_SINGLE_STRAND_BIAS" in out_vqc["error_codes"]
+    assert "VCF_SOR_EXCEEDED" in out_vqc["error_codes"]
+
 
 def test_cli_fastq_utf8_bom_emits_valid_json(tmp_path: Path) -> None:
     """CLI fastq command must emit valid UTF-8 JSON (not UnicodeEncodeError) on BOM FASTQ."""
@@ -144,8 +165,8 @@ def test_core_import_never_loads_optional_duckdb_or_pyarrow() -> None:
             sys.executable,
             "-c",
             (
-                "import sys, omicsql, omicsql.cli, omicsql.vcf_header, omicsql.synthetic; "
-                "assert omicsql.__version__ == '0.2.1'; "
+                "import sys, omicsql, omicsql.cli, omicsql.vcf_header, omicsql.vcf_qc, omicsql.synthetic; "
+                "assert omicsql.__version__ == '0.3.0.dev0'; "
                 "assert 'duckdb' not in sys.modules, 'duckdb imported eagerly'; "
                 "assert 'pyarrow' not in sys.modules, 'pyarrow imported eagerly'"
             ),

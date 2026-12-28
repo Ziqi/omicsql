@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "omicsql"
-version = "0.2.1"
+version = "0.3.0.dev0"
 description = "Zero-dependency VCF, BED, HGVS, assembly build, and FASTQ validator with optional DuckDB SQL reader."
 readme = "README.md"
 license = "Apache-2.0"

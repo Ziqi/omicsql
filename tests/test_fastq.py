@@ -234,3 +234,32 @@ class TestFastqDeterministicAudit:
         assert not rep_surr.ok
         assert "FASTQ_INVALID_HEADER" in rep_surr.error_codes
         assert rep_surr.to_canonical_json().encode("utf-8")
+
+    def test_adapter_contamination_and_gc_shift_gates(self) -> None:
+        clean_seq = "ACGTACGTAC" * 5
+        adapter_seq = "ACGTACGTAC" * 3 + "AGATCGGAAGAG" + "ACGTACGT"
+        qual = "555" + "I" * 47
+
+        # 2 of 4 reads (50%) carry TruSeq adapter prefix -> fails clinical_illumina (max 5%).
+        fq_adapter = (
+            _make_read("R1", clean_seq, qual)
+            + _make_read("R2", clean_seq, qual)
+            + _make_read("R3", adapter_seq, qual)
+            + _make_read("R4", adapter_seq, qual)
+        )
+        rep_ad = audit_fastq_text(fq_adapter, policy=FastqQcPolicy.clinical_illumina())
+        assert not rep_ad.ok
+        assert "FASTQ_ADAPTER_CONTAMINATION" in rep_ad.error_codes
+        assert rep_ad.summary["adapter_contaminated_reads"] == 2
+        assert rep_ad.summary["adapter_read_ratio"] == 0.5
+        assert rep_ad.summary["adapter_hits_by_motif"]["AGATCGGAAGAG"] == 2
+
+        # Extreme GC bias (84% GC) fails clinical_illumina expected_gc_range (0.35, 0.65).
+        gc_heavy_seq = "GGGGCCCCGG" * 4 + "GGCCAATTCC"
+        fq_gc = _make_read("GC1", gc_heavy_seq, qual) + _make_read("GC2", gc_heavy_seq, qual)
+        rep_gc = audit_fastq_text(fq_gc, policy=FastqQcPolicy.clinical_illumina())
+        assert not rep_gc.ok
+        assert "FASTQ_GC_BIAS_OUT_OF_RANGE" in rep_gc.error_codes
+        assert rep_gc.summary["gc_shift_from_expected"] > 0.30
+        assert rep_gc.summary["mean_read_gc"] > 0.80
+        assert rep_gc.summary["read_gc_std"] == 0.0

@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import gzip
 import re
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TextIO
 
+from omicsql.models import AuditReport, Finding, Severity, normalize_chrom
 from omicsql.vcf_header import (
     VcfFieldSpec,
     VcfHeader,
@@ -435,9 +436,852 @@ def register_vcf(
     return rel
 
 
+def _sql_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _sql_norm_chrom(col_expr: str) -> str:
+    """SQL expression matching omicsql.models.normalize_chrom(..., style='ucsc')."""
+    return (
+        "CASE "
+        f"WHEN lower(trim({col_expr})) IN ('m','mt','chrm','chrmt') THEN 'chrM' "
+        f"WHEN regexp_matches(lower(trim({col_expr})), '^(chr)?(x|y)$') "
+        f"THEN 'chr' || upper(regexp_replace(lower(trim({col_expr})), '^chr', '')) "
+        f"WHEN regexp_matches(lower(trim({col_expr})), '^(chr)?0*([1-9]|1[0-9]|2[0-2])$') "
+        f"THEN 'chr' || CAST(CAST(regexp_replace(lower(trim({col_expr})), '^chr', '') AS INTEGER) AS VARCHAR) "
+        f"ELSE trim({col_expr}) END"
+    )
+
+
+def _load_bed_intervals(
+    bed_source: str | Path | Iterable[tuple[str, int, int] | tuple[str, int, int, str]],
+) -> list[tuple[str, int, int, str]]:
+    """Load 0-based half-open BED intervals with optional 4th-column locus name."""
+    raw_rows: list[tuple[str, int, int, str]] = []
+    if isinstance(bed_source, (str, Path)):
+        p = Path(bed_source)
+        with p.open("rb") as raw:
+            is_gz = raw.read(2) == b"\x1f\x8b"
+        opener = gzip.open if is_gz else open
+        with opener(p, mode="rt", encoding="utf-8") as fh:
+            for line_no, line in enumerate(fh, 1):
+                stripped = line.strip()
+                if (
+                    not stripped
+                    or stripped.startswith("#")
+                    or stripped.startswith("track ")
+                    or stripped.startswith("browser ")
+                ):
+                    continue
+                cols = stripped.split("\t")
+                if len(cols) < 3:
+                    cols = stripped.split()
+                if len(cols) < 3:
+                    raise ValueError(f"Malformed BED line {line_no}: {stripped[:100]!r}")
+                chrom = normalize_chrom(cols[0], style="ucsc")
+                start = int(cols[1])
+                end = int(cols[2])
+                if start < 0 or end <= start:
+                    raise ValueError(f"Invalid BED interval at line {line_no}: {chrom}:{start}-{end}")
+                label = cols[3] if len(cols) >= 4 and cols[3] else f"{chrom}:{start}-{end}"
+                raw_rows.append((chrom, start, end, label))
+    else:
+        for item in bed_source:
+            chrom = normalize_chrom(item[0], style="ucsc")
+            start = int(item[1])
+            end = int(item[2])
+            if start < 0 or end <= start:
+                raise ValueError(f"Invalid BED interval: {chrom}:{start}-{end}")
+            label = str(item[3]) if len(item) >= 4 and item[3] else f"{chrom}:{start}-{end}"
+            raw_rows.append((chrom, start, end, label))
+    return raw_rows
+
+
+def _merge_bed_intervals(intervals: list[tuple[str, int, int, str]]) -> list[tuple[str, int, int]]:
+    """Merge overlapping or adjacent BED intervals per chromosome for exact territory sizing."""
+    by_chrom: dict[str, list[tuple[int, int]]] = {}
+    for chrom, start, end, _ in intervals:
+        by_chrom.setdefault(chrom, []).append((start, end))
+
+    merged: list[tuple[str, int, int]] = []
+    for chrom in sorted(by_chrom):
+        spans = sorted(by_chrom[chrom])
+        cur_s, cur_e = spans[0]
+        for s, e in spans[1:]:
+            if s <= cur_e:
+                cur_e = max(cur_e, e)
+            else:
+                merged.append((chrom, cur_s, cur_e))
+                cur_s, cur_e = s, e
+        merged.append((chrom, cur_s, cur_e))
+    return merged
+
+
+def compute_tmb(
+    vcf_path: str | Path,
+    capture_bed: str | Path | Iterable[tuple[str, int, int] | tuple[str, int, int, str]],
+    *,
+    con: duckdb.DuckDBPyConnection | None = None,
+    sample: str | None = None,
+    normal_sample: str | None = None,
+    min_depth: int = 100,
+    min_alt_reads: int = 5,
+    min_vaf: float = 0.05,
+    max_fisher_strand: float = 60.0,
+    max_sor: float = 3.0,
+    min_alt_reads_per_strand: int = 1,
+    require_pass: bool = True,
+    max_normal_alt_reads: int = 2,
+    max_normal_vaf: float = 0.02,
+    include_consequences: tuple[str, ...] | None = None,
+    exclude_info_flags: tuple[str, ...] = ("GERMLINE", "PON", "CHIP"),
+    min_capture_mb: float = 0.1,
+    high_tmb_threshold: float = 10.0,
+) -> AuditReport:
+    """Compute exome/panel capture Tumor Mutational Burden (mut/Mb) via DuckDB SQL."""
+    duckdb, pa = _require_duckdb_and_pyarrow()
+    findings: list[Finding] = []
+
+    raw_intervals = _load_bed_intervals(capture_bed)
+    if not raw_intervals:
+        findings.append(
+            Finding(
+                code="TMB_EMPTY_CAPTURE_BED",
+                severity=Severity.FAIL,
+                message="Capture BED contains zero valid intervals.",
+                field="capture_bed",
+                observed=0,
+            )
+        )
+        return AuditReport(ok=False, module="duckdb.tmb", findings=tuple(findings))
+
+    merged_bed = _merge_bed_intervals(raw_intervals)
+    capture_bp = sum(e - s for _, s, e in merged_bed)
+    capture_mb = capture_bp / 1_000_000.0
+    if capture_mb < min_capture_mb:
+        findings.append(
+            Finding(
+                code="TMB_SMALL_CAPTURE_TERRITORY",
+                severity=Severity.WARN,
+                message=(
+                    f"Merged capture territory ({capture_mb:.4f} Mb) is below recommended minimum "
+                    f"({min_capture_mb:.4f} Mb); TMB variance may be elevated."
+                ),
+                field="capture_mb",
+                expected=f">= {min_capture_mb}",
+                observed=round(capture_mb, 6),
+            )
+        )
+
+    header = _read_header_only(vcf_path)
+    tumor_sample: str | None = None
+    if header.samples:
+        if sample is not None:
+            if sample not in header.samples:
+                raise ValueError(f"Sample {sample!r} not found in VCF header: {header.samples}")
+            tumor_sample = sample
+        else:
+            tumor_sample = header.samples[0]
+    elif sample is not None:
+        raise ValueError(f"Requested sample {sample!r}, but VCF has no sample columns.")
+
+    if normal_sample is not None:
+        if normal_sample not in header.samples:
+            raise ValueError(f"Normal sample {normal_sample!r} not found in VCF header: {header.samples}")
+        if normal_sample == tumor_sample:
+            raise ValueError("normal_sample must differ from tumor sample.")
+
+    owned_conn = con is None
+    conn = duckdb.connect() if owned_conn else con
+    v_tbl = "__omicsql_tmb_vcf"
+    b_tbl = "__omicsql_tmb_bed"
+
+    try:
+        register_vcf(conn, vcf_path, view_name=v_tbl, materialize=True)
+        bed_table = pa.table(
+            {
+                "chrom_norm": [c for c, _, _ in merged_bed],
+                "bed_start": [s for _, s, _ in merged_bed],
+                "bed_end": [e for _, _, e in merged_bed],
+            },
+            schema=pa.schema(
+                [("chrom_norm", pa.string()), ("bed_start", pa.int64()), ("bed_end", pa.int64())]
+            ),
+        )
+        conn.register(b_tbl, bed_table)
+
+        has_fmt_dp = tumor_sample is not None and "DP" in header.format_specs
+        has_fmt_ad = tumor_sample is not None and "AD" in header.format_specs
+        has_fmt_sb = tumor_sample is not None and "SB" in header.format_specs
+        has_info_dp = "DP" in header.info_specs
+        has_info_ad = "AD" in header.info_specs
+        has_info_af = "AF" in header.info_specs
+        has_info_fs = "FS" in header.info_specs
+        has_info_sor = "SOR" in header.info_specs
+        has_info_sb = "SB" in header.info_specs
+        has_info_csq = "CSQ" in header.info_specs
+
+        t_q = _sql_quote(tumor_sample) if tumor_sample is not None else ""
+        n_q = _sql_quote(normal_sample) if normal_sample is not None else ""
+
+        dp_expr = (
+            f"v.samples[{t_q}].DP"
+            if has_fmt_dp
+            else ("v.info.DP" if has_info_dp else "CAST(NULL AS BIGINT)")
+        )
+        ref_r_expr = (
+            f"v.samples[{t_q}].AD[1]"
+            if has_fmt_ad
+            else ("v.info.AD[1]" if has_info_ad else "CAST(NULL AS BIGINT)")
+        )
+        alt_r_expr = (
+            f"v.samples[{t_q}].AD[2]"
+            if has_fmt_ad
+            else ("v.info.AD[2]" if has_info_ad else "CAST(NULL AS BIGINT)")
+        )
+        af_fallback = (
+            "v.info.AF[1]"
+            if (has_info_af and header.info_specs["AF"].number != "1")
+            else ("v.info.AF" if has_info_af else "CAST(NULL AS DOUBLE)")
+        )
+        vaf_expr = (
+            f"CASE WHEN ({ref_r_expr}) IS NOT NULL AND ({alt_r_expr}) IS NOT NULL "
+            f"AND (({ref_r_expr}) + ({alt_r_expr})) > 0 "
+            f"THEN CAST({alt_r_expr} AS DOUBLE) / CAST(({ref_r_expr}) + ({alt_r_expr}) AS DOUBLE) "
+            f"ELSE CAST({af_fallback} AS DOUBLE) END"
+        )
+        fs_expr = "CAST(v.info.FS AS DOUBLE)" if has_info_fs else "CAST(NULL AS DOUBLE)"
+        info_sor_expr = "CAST(v.info.SOR AS DOUBLE)" if has_info_sor else "CAST(NULL AS DOUBLE)"
+        sb_expr = (
+            f"v.samples[{t_q}].SB"
+            if has_fmt_sb
+            else ("v.info.SB" if has_info_sb else "CAST(NULL AS BIGINT[])")
+        )
+        sb_sor_expr = (
+            f"CASE WHEN ({sb_expr}) IS NOT NULL AND len({sb_expr}) >= 4 THEN "
+            f"ln(((({sb_expr})[1] + 1.0) * (({sb_expr})[4] + 1.0)) / "
+            f"((({sb_expr})[2] + 1.0) * (({sb_expr})[3] + 1.0)) "
+            f"+ ((({sb_expr})[2] + 1.0) * (({sb_expr})[3] + 1.0)) / "
+            f"((({sb_expr})[1] + 1.0) * (({sb_expr})[4] + 1.0))) "
+            f"+ ln(least(({sb_expr})[1] + 1.0, ({sb_expr})[2] + 1.0) / "
+            f"greatest(({sb_expr})[1] + 1.0, ({sb_expr})[2] + 1.0)) "
+            f"- ln(least(({sb_expr})[3] + 1.0, ({sb_expr})[4] + 1.0) / "
+            f"greatest(({sb_expr})[3] + 1.0, ({sb_expr})[4] + 1.0)) "
+            "ELSE NULL END"
+        )
+        eff_sor_expr = (
+            f"CASE WHEN ({info_sor_expr}) IS NOT NULL AND ({sb_sor_expr}) IS NOT NULL "
+            f"THEN greatest({info_sor_expr}, {sb_sor_expr}) "
+            f"ELSE coalesce({sb_sor_expr}, {info_sor_expr}) END"
+        )
+        strand_ok_expr = (
+            f"(({sb_expr}) IS NULL OR len({sb_expr}) < 4 "
+            f"OR (({sb_expr})[3] >= {min_alt_reads_per_strand} AND ({sb_expr})[4] >= {min_alt_reads_per_strand}))"
+        )
+
+        excl_clauses: list[str] = []
+        for flag_name in exclude_info_flags:
+            spec = header.info_specs.get(flag_name)
+            if spec is not None and (spec.type or "").lower() == "flag":
+                excl_clauses.append(f"coalesce(v.info.{flag_name}, FALSE)")
+        if "ORIGIN" in header.info_specs:
+            excl_clauses.append("upper(coalesce(v.info.ORIGIN, '')) IN ('GERMLINE', 'CHIP', 'PON')")
+        if normal_sample is not None and has_fmt_ad:
+            n_ref = f"v.samples[{n_q}].AD[1]"
+            n_alt = f"v.samples[{n_q}].AD[2]"
+            n_vaf = (
+                f"CASE WHEN ({n_ref}) IS NOT NULL AND ({n_alt}) IS NOT NULL AND (({n_ref}) + ({n_alt})) > 0 "
+                f"THEN CAST({n_alt} AS DOUBLE) / CAST(({n_ref}) + ({n_alt}) AS DOUBLE) ELSE 0.0 END"
+            )
+            excl_clauses.append(
+                f"(coalesce({n_alt}, 0) > {max_normal_alt_reads} OR ({n_vaf}) >= {max_normal_vaf})"
+            )
+        is_excluded_expr = " OR ".join(excl_clauses) if excl_clauses else "FALSE"
+
+        if include_consequences and has_info_csq:
+            csq_list = ", ".join(_sql_quote(c.lower()) for c in include_consequences)
+            csq_ok_expr = f"lower(coalesce(v.info.CSQ, '')) IN ({csq_list})"
+        else:
+            csq_ok_expr = "TRUE"
+
+        pass_expr = "coalesce(v.filter, '.') IN ('PASS', '.')" if require_pass else "TRUE"
+        chrom_norm_sql = _sql_norm_chrom("v.chrom")
+
+        sql = f"""
+        WITH base AS (
+            SELECT
+                {chrom_norm_sql} AS chrom_norm,
+                v.pos,
+                v.ref,
+                v.alt,
+                ({pass_expr}) AS filter_ok,
+                (v.alt IS NOT NULL AND left(v.alt, 1) <> '<' AND v.alt <> '*') AS concrete_ok,
+                ({dp_expr}) AS dp,
+                ({alt_r_expr}) AS alt_reads,
+                ({vaf_expr}) AS vaf,
+                ({fs_expr}) AS fs,
+                ({eff_sor_expr}) AS sor,
+                ({strand_ok_expr}) AS strand_ok,
+                ({is_excluded_expr}) AS is_excluded,
+                ({csq_ok_expr}) AS csq_ok
+            FROM "{v_tbl}" v
+        ),
+        in_cap AS (
+            SELECT DISTINCT b_row.chrom_norm, b_row.pos, b_row.ref, b_row.alt,
+                   b_row.filter_ok, b_row.concrete_ok, b_row.dp, b_row.alt_reads,
+                   b_row.vaf, b_row.fs, b_row.sor, b_row.strand_ok, b_row.is_excluded, b_row.csq_ok
+            FROM base b_row
+            INNER JOIN "{b_tbl}" cap
+              ON b_row.chrom_norm = cap.chrom_norm
+             AND b_row.pos > cap.bed_start
+             AND b_row.pos <= cap.bed_end
+        ),
+        scored AS (
+            SELECT *,
+                   (
+                       filter_ok
+                       AND concrete_ok
+                       AND (dp IS NULL OR dp >= {min_depth})
+                       AND (alt_reads IS NULL OR alt_reads >= {min_alt_reads})
+                       AND (vaf IS NULL OR vaf >= {min_vaf})
+                       AND (fs IS NULL OR fs <= {max_fisher_strand})
+                       AND (sor IS NULL OR sor <= {max_sor})
+                       AND strand_ok
+                   ) AS qc_ok
+            FROM in_cap
+        )
+        SELECT
+            (SELECT COUNT(*) FROM base) AS total_scanned,
+            COUNT(*) AS in_capture,
+            SUM(CASE WHEN NOT qc_ok THEN 1 ELSE 0 END) AS failed_qc,
+            SUM(CASE WHEN qc_ok AND is_excluded THEN 1 ELSE 0 END) AS excluded_germline_or_chip,
+            SUM(CASE WHEN qc_ok AND NOT is_excluded AND csq_ok THEN 1 ELSE 0 END) AS qualifying_mutations
+        FROM scored
+        """
+        rows = conn.sql(sql).fetchall()
+        row = rows[0]
+        total_scanned = int(row[0] or 0)
+        in_capture = int(row[1] or 0)
+        failed_qc = int(row[2] or 0)
+        excluded_germline_or_chip = int(row[3] or 0)
+        qualifying = int(row[4] or 0)
+    finally:
+        if owned_conn:
+            conn.close()
+        else:
+            conn.execute(f'DROP TABLE IF EXISTS "{v_tbl}"')
+            conn.unregister(b_tbl)
+
+    tmb = qualifying / capture_mb
+    classification = "TMB-High" if tmb >= high_tmb_threshold else "TMB-Low"
+    ok = not any(f.severity is Severity.FAIL for f in findings)
+    return AuditReport(
+        ok=ok,
+        module="duckdb.tmb",
+        findings=tuple(findings),
+        summary={
+            "source": Path(vcf_path).name,
+            "sample": tumor_sample,
+            "normal_sample": normal_sample,
+            "capture_bp": capture_bp,
+            "capture_mb": round(capture_mb, 6),
+            "total_variants_scanned": total_scanned,
+            "in_capture_variants": in_capture,
+            "failed_qc_variants": failed_qc,
+            "excluded_germline_or_chip_variants": excluded_germline_or_chip,
+            "qualifying_mutations": qualifying,
+            "tmb_mut_per_mb": round(tmb, 4),
+            "high_tmb_threshold": high_tmb_threshold,
+            "classification": classification,
+        },
+    )
+
+
+def _compute_msi_from_arrow_table(
+    conn: duckdb.DuckDBPyConnection,
+    table_name: str,
+    *,
+    has_normal: bool,
+    min_loci: int,
+    min_locus_depth: int,
+    entropy_unstable_threshold: float,
+    jensen_shannon_threshold: float,
+    msi_high_fraction: float,
+    msi_low_fraction: float,
+    source_name: str,
+) -> AuditReport:
+    if has_normal:
+        sql = f"""
+        WITH agg AS (
+            SELECT
+                locus_id,
+                allele_length,
+                SUM(read_count)::DOUBLE AS t_cnt,
+                SUM(normal_read_count)::DOUBLE AS n_cnt
+            FROM "{table_name}"
+            GROUP BY locus_id, allele_length
+        ),
+        totals AS (
+            SELECT
+                locus_id,
+                SUM(t_cnt) AS t_tot,
+                SUM(n_cnt) AS n_tot
+            FROM agg
+            GROUP BY locus_id
+        ),
+        probs AS (
+            SELECT
+                a.locus_id,
+                t.t_tot,
+                t.n_tot,
+                CASE WHEN t.t_tot > 0 THEN a.t_cnt / t.t_tot ELSE 0.0 END AS p_t,
+                CASE WHEN t.n_tot > 0 THEN a.n_cnt / t.n_tot ELSE 0.0 END AS p_n
+            FROM agg a
+            INNER JOIN totals t ON a.locus_id = t.locus_id
+        ),
+        metrics AS (
+            SELECT
+                locus_id,
+                CAST(MAX(t_tot) AS BIGINT) AS tumor_depth,
+                CAST(MAX(n_tot) AS BIGINT) AS normal_depth,
+                -SUM(CASE WHEN p_t > 0 THEN p_t * (ln(p_t) / ln(2.0)) ELSE 0.0 END) AS entropy_bits,
+                0.5 * SUM(
+                    CASE WHEN p_t > 0 THEN p_t * (ln(p_t / (0.5 * (p_t + p_n))) / ln(2.0)) ELSE 0.0 END
+                    + CASE WHEN p_n > 0 THEN p_n * (ln(p_n / (0.5 * (p_t + p_n))) / ln(2.0)) ELSE 0.0 END
+                ) AS jsd_bits
+            FROM probs
+            WHERE t_tot >= {min_locus_depth} AND n_tot >= {min_locus_depth}
+            GROUP BY locus_id
+        )
+        SELECT locus_id, tumor_depth, normal_depth, entropy_bits, jsd_bits
+        FROM metrics
+        ORDER BY locus_id
+        """
+    else:
+        sql = f"""
+        WITH agg AS (
+            SELECT
+                locus_id,
+                allele_length,
+                SUM(read_count)::DOUBLE AS t_cnt
+            FROM "{table_name}"
+            GROUP BY locus_id, allele_length
+        ),
+        totals AS (
+            SELECT locus_id, SUM(t_cnt) AS t_tot
+            FROM agg
+            GROUP BY locus_id
+        ),
+        probs AS (
+            SELECT
+                a.locus_id,
+                t.t_tot,
+                CASE WHEN t.t_tot > 0 THEN a.t_cnt / t.t_tot ELSE 0.0 END AS p_t
+            FROM agg a
+            INNER JOIN totals t ON a.locus_id = t.locus_id
+        ),
+        metrics AS (
+            SELECT
+                locus_id,
+                CAST(MAX(t_tot) AS BIGINT) AS tumor_depth,
+                CAST(NULL AS BIGINT) AS normal_depth,
+                -SUM(CASE WHEN p_t > 0 THEN p_t * (ln(p_t) / ln(2.0)) ELSE 0.0 END) AS entropy_bits,
+                CAST(NULL AS DOUBLE) AS jsd_bits
+            FROM probs
+            WHERE t_tot >= {min_locus_depth}
+            GROUP BY locus_id
+        )
+        SELECT locus_id, tumor_depth, normal_depth, entropy_bits, jsd_bits
+        FROM metrics
+        ORDER BY locus_id
+        """
+
+    rows = conn.sql(sql).fetchall()
+    per_locus: list[dict[str, Any]] = []
+    unstable_count = 0
+    entropy_vals: list[float] = []
+    jsd_vals: list[float] = []
+
+    for locus_id, t_depth, n_depth, entropy_bits, jsd_bits in rows:
+        ent = max(0.0, float(entropy_bits))
+        jsd = max(0.0, float(jsd_bits)) if jsd_bits is not None else None
+        if jsd is not None:
+            is_unstable = ent >= entropy_unstable_threshold and jsd >= jensen_shannon_threshold
+            jsd_vals.append(jsd)
+        else:
+            is_unstable = ent >= entropy_unstable_threshold
+        entropy_vals.append(ent)
+        if is_unstable:
+            unstable_count += 1
+        per_locus.append(
+            {
+                "locus_id": str(locus_id),
+                "tumor_depth": int(t_depth),
+                "normal_depth": int(n_depth) if n_depth is not None else None,
+                "shannon_entropy_bits": round(ent, 6),
+                "jsd_bits": round(jsd, 6) if jsd is not None else None,
+                "unstable": is_unstable,
+            }
+        )
+
+    evaluable = len(per_locus)
+    findings: list[Finding] = []
+    if evaluable < min_loci:
+        findings.append(
+            Finding(
+                code="MSI_INSUFFICIENT_EVALUABLE_LOCI",
+                severity=Severity.FAIL,
+                message=(
+                    f"Only {evaluable} microsatellite loci met minimum depth ({min_locus_depth}); "
+                    f"at least {min_loci} evaluable loci are required."
+                ),
+                field="evaluable_loci",
+                expected=f">= {min_loci}",
+                observed=evaluable,
+            )
+        )
+        status = "INDETERMINATE"
+        msi_score: float | None = None
+    else:
+        msi_score = unstable_count / evaluable
+        if msi_score >= msi_high_fraction:
+            status = "MSI-H"
+        elif msi_score >= msi_low_fraction:
+            status = "MSI-L"
+        else:
+            status = "MSS"
+
+    ok = not any(f.severity is Severity.FAIL for f in findings)
+    return AuditReport(
+        ok=ok,
+        module="duckdb.msi",
+        findings=tuple(findings),
+        summary={
+            "source": source_name,
+            "paired_normal": has_normal,
+            "evaluable_loci": evaluable,
+            "unstable_loci": unstable_count,
+            "msi_score": round(msi_score, 6) if msi_score is not None else None,
+            "status": status,
+            "mean_entropy_bits": round(sum(entropy_vals) / len(entropy_vals), 6) if entropy_vals else None,
+            "mean_jsd_bits": round(sum(jsd_vals) / len(jsd_vals), 6) if jsd_vals else None,
+            "entropy_unstable_threshold": entropy_unstable_threshold,
+            "jensen_shannon_threshold": jensen_shannon_threshold if has_normal else None,
+            "per_locus": per_locus,
+        },
+    )
+
+
+def compute_msi_from_length_table(
+    rows: Iterable[dict[str, Any]],
+    *,
+    con: duckdb.DuckDBPyConnection | None = None,
+    min_loci: int = 5,
+    min_locus_depth: int = 20,
+    entropy_unstable_threshold: float = 1.5,
+    jensen_shannon_threshold: float = 0.15,
+    msi_high_fraction: float = 0.30,
+    msi_low_fraction: float = 0.10,
+    source_name: str = "<length_table>",
+) -> AuditReport:
+    """Compute microsatellite Shannon entropy (bits) and optional paired JSD in DuckDB."""
+    duckdb, pa = _require_duckdb_and_pyarrow()
+    materialized = list(rows)
+    if not materialized:
+        return AuditReport(
+            ok=False,
+            module="duckdb.msi",
+            findings=(
+                Finding(
+                    code="MSI_INSUFFICIENT_EVALUABLE_LOCI",
+                    severity=Severity.FAIL,
+                    message="Microsatellite repeat-length table is empty.",
+                    field="evaluable_loci",
+                    expected=f">= {min_loci}",
+                    observed=0,
+                ),
+            ),
+            summary={"source": source_name, "evaluable_loci": 0, "status": "INDETERMINATE"},
+        )
+
+    has_normal = any(r.get("normal_read_count") is not None for r in materialized)
+    cols: dict[str, list[Any]] = {
+        "locus_id": [str(r["locus_id"]) for r in materialized],
+        "allele_length": [int(r["allele_length"]) for r in materialized],
+        "read_count": [int(r["read_count"]) for r in materialized],
+    }
+    fields: list[tuple[str, Any]] = [
+        ("locus_id", pa.string()),
+        ("allele_length", pa.int64()),
+        ("read_count", pa.int64()),
+    ]
+    if has_normal:
+        cols["normal_read_count"] = [int(r.get("normal_read_count") or 0) for r in materialized]
+        fields.append(("normal_read_count", pa.int64()))
+
+    tbl = pa.table(cols, schema=pa.schema(fields))
+    owned_conn = con is None
+    conn = duckdb.connect() if owned_conn else con
+    tbl_name = "__omicsql_msi_lengths"
+    try:
+        conn.register(tbl_name, tbl)
+        return _compute_msi_from_arrow_table(
+            conn,
+            tbl_name,
+            has_normal=has_normal,
+            min_loci=min_loci,
+            min_locus_depth=min_locus_depth,
+            entropy_unstable_threshold=entropy_unstable_threshold,
+            jensen_shannon_threshold=jensen_shannon_threshold,
+            msi_high_fraction=msi_high_fraction,
+            msi_low_fraction=msi_low_fraction,
+            source_name=source_name,
+        )
+    finally:
+        if owned_conn:
+            conn.close()
+        else:
+            conn.unregister(tbl_name)
+
+
+def compute_msi_from_vcf(
+    vcf_path: str | Path,
+    *,
+    loci_bed: str | Path | Iterable[tuple[str, int, int] | tuple[str, int, int, str]] | None = None,
+    con: duckdb.DuckDBPyConnection | None = None,
+    sample: str | None = None,
+    normal_sample: str | None = None,
+    min_loci: int = 5,
+    min_locus_depth: int = 20,
+    entropy_unstable_threshold: float = 1.5,
+    jensen_shannon_threshold: float = 0.15,
+    msi_high_fraction: float = 0.30,
+    msi_low_fraction: float = 0.10,
+) -> AuditReport:
+    """Compute microsatellite Shannon-entropy MSI score directly from a VCF/VCF.GZ in DuckDB."""
+    duckdb, pa = _require_duckdb_and_pyarrow()
+    header = _read_header_only(vcf_path)
+    tumor_sample: str | None = None
+    if header.samples:
+        if sample is not None:
+            if sample not in header.samples:
+                raise ValueError(f"Sample {sample!r} not found in VCF header: {header.samples}")
+            tumor_sample = sample
+        else:
+            tumor_sample = header.samples[0]
+    elif sample is not None:
+        raise ValueError(f"Requested sample {sample!r}, but VCF has no sample columns.")
+
+    if normal_sample is not None:
+        if normal_sample not in header.samples:
+            raise ValueError(f"Normal sample {normal_sample!r} not found in VCF header: {header.samples}")
+        if normal_sample == tumor_sample:
+            raise ValueError("normal_sample must differ from tumor sample.")
+
+    owned_conn = con is None
+    conn = duckdb.connect() if owned_conn else con
+    v_tbl = "__omicsql_msi_vcf"
+    b_tbl = "__omicsql_msi_bed"
+    has_bed = loci_bed is not None
+
+    try:
+        register_vcf(conn, vcf_path, view_name=v_tbl, materialize=True)
+        bed_join_sql = ""
+        locus_id_sql = (
+            "coalesce(v.info.MS_LOCUS, v.chrom || ':' || CAST(v.pos AS VARCHAR))"
+            if "MS_LOCUS" in header.info_specs
+            else "v.chrom || ':' || CAST(v.pos AS VARCHAR)"
+        )
+        if has_bed and loci_bed is not None:
+            intervals = _load_bed_intervals(loci_bed)
+            bed_tbl = pa.table(
+                {
+                    "chrom_norm": [c for c, _, _, _ in intervals],
+                    "bed_start": [s for _, s, _, _ in intervals],
+                    "bed_end": [e for _, _, e, _ in intervals],
+                    "locus_id": [lbl for _, _, _, lbl in intervals],
+                },
+                schema=pa.schema(
+                    [
+                        ("chrom_norm", pa.string()),
+                        ("bed_start", pa.int64()),
+                        ("bed_end", pa.int64()),
+                        ("locus_id", pa.string()),
+                    ]
+                ),
+            )
+            conn.register(b_tbl, bed_tbl)
+            bed_join_sql = (
+                f'INNER JOIN "{b_tbl}" b '
+                f"ON {_sql_norm_chrom('v.chrom')} = b.chrom_norm "
+                "AND v.pos > b.bed_start AND v.pos <= b.bed_end"
+            )
+            locus_id_sql = "b.locus_id"
+
+        has_fmt_msl = tumor_sample is not None and "MSL" in header.format_specs
+        has_info_msl = "MSL" in header.info_specs
+        has_fmt_ad = tumor_sample is not None and "AD" in header.format_specs
+        has_info_ad = "AD" in header.info_specs
+
+        t_q = _sql_quote(tumor_sample) if tumor_sample is not None else ""
+        n_q = _sql_quote(normal_sample) if normal_sample is not None else ""
+
+        t_msl_expr = (
+            f"v.samples[{t_q}].MSL"
+            if has_fmt_msl
+            else ("v.info.MSL" if has_info_msl else "CAST(NULL AS VARCHAR)")
+        )
+        n_msl_expr = (
+            f"v.samples[{n_q}].MSL"
+            if (normal_sample is not None and has_fmt_msl)
+            else "CAST(NULL AS VARCHAR)"
+        )
+        t_ad_expr = (
+            f"v.samples[{t_q}].AD"
+            if has_fmt_ad
+            else ("v.info.AD" if has_info_ad else "CAST(NULL AS BIGINT[])")
+        )
+        n_ad_expr = (
+            f"v.samples[{n_q}].AD"
+            if (normal_sample is not None and has_fmt_ad)
+            else "CAST(NULL AS BIGINT[])"
+        )
+
+        rows = conn.sql(
+            f"""
+            SELECT {locus_id_sql} AS locus_id, v.ref, v.alt_alleles,
+                   {t_msl_expr} AS t_msl, {n_msl_expr} AS n_msl,
+                   {t_ad_expr} AS t_ad, {n_ad_expr} AS n_ad
+            FROM "{v_tbl}" v
+            {bed_join_sql}
+            """
+        ).fetchall()
+    finally:
+        if owned_conn:
+            conn.close()
+        else:
+            conn.execute(f'DROP TABLE IF EXISTS "{v_tbl}"')
+            if has_bed:
+                conn.unregister(b_tbl)
+
+    length_rows: list[dict[str, Any]] = []
+    use_normal = normal_sample is not None
+
+    def _parse_msl(raw: Any) -> dict[int, int]:
+        counts: dict[int, int] = {}
+        if not raw:
+            return counts
+        tokens = raw if isinstance(raw, list) else str(raw).split(",")
+        for tok in tokens:
+            part = str(tok).strip()
+            if "=" in part:
+                k_s, v_s = part.split("=", 1)
+            elif ":" in part:
+                k_s, v_s = part.split(":", 1)
+            else:
+                continue
+            counts[int(k_s)] = counts.get(int(k_s), 0) + int(v_s)
+        return counts
+
+    for locus_id, ref, alt_alleles, t_msl, n_msl, t_ad, n_ad in rows:
+        t_hist = _parse_msl(t_msl)
+        n_hist = _parse_msl(n_msl) if use_normal else {}
+        if t_hist:
+            all_lens = sorted(set(t_hist) | set(n_hist))
+            for alen in all_lens:
+                entry: dict[str, Any] = {
+                    "locus_id": str(locus_id),
+                    "allele_length": alen,
+                    "read_count": t_hist.get(alen, 0),
+                }
+                if use_normal:
+                    entry["normal_read_count"] = n_hist.get(alen, 0)
+                length_rows.append(entry)
+            continue
+
+        if t_ad is None:
+            continue
+        alleles = [ref] + list(alt_alleles or [])
+        ref_len = len(ref)
+        for idx, allele in enumerate(alleles):
+            if idx >= len(t_ad) or t_ad[idx] is None:
+                continue
+            shift = len(allele) - ref_len
+            entry = {
+                "locus_id": str(locus_id),
+                "allele_length": shift,
+                "read_count": int(t_ad[idx]),
+            }
+            if use_normal:
+                n_cnt = (
+                    int(n_ad[idx])
+                    if (n_ad is not None and idx < len(n_ad) and n_ad[idx] is not None)
+                    else 0
+                )
+                entry["normal_read_count"] = n_cnt
+            length_rows.append(entry)
+
+    return compute_msi_from_length_table(
+        length_rows,
+        con=con,
+        min_loci=min_loci,
+        min_locus_depth=min_locus_depth,
+        entropy_unstable_threshold=entropy_unstable_threshold,
+        jensen_shannon_threshold=jensen_shannon_threshold,
+        msi_high_fraction=msi_high_fraction,
+        msi_low_fraction=msi_low_fraction,
+        source_name=Path(vcf_path).name,
+    )
+
+
+def compute_msi(
+    source: str | Path | Iterable[dict[str, Any]],
+    *,
+    loci_bed: str | Path | Iterable[tuple[str, int, int] | tuple[str, int, int, str]] | None = None,
+    con: duckdb.DuckDBPyConnection | None = None,
+    sample: str | None = None,
+    normal_sample: str | None = None,
+    min_loci: int = 5,
+    min_locus_depth: int = 20,
+    entropy_unstable_threshold: float = 1.5,
+    jensen_shannon_threshold: float = 0.15,
+    msi_high_fraction: float = 0.30,
+    msi_low_fraction: float = 0.10,
+) -> AuditReport:
+    """Compute microsatellite instability (MSI) via Shannon entropy in DuckDB."""
+    if isinstance(source, (str, Path)):
+        return compute_msi_from_vcf(
+            source,
+            loci_bed=loci_bed,
+            con=con,
+            sample=sample,
+            normal_sample=normal_sample,
+            min_loci=min_loci,
+            min_locus_depth=min_locus_depth,
+            entropy_unstable_threshold=entropy_unstable_threshold,
+            jensen_shannon_threshold=jensen_shannon_threshold,
+            msi_high_fraction=msi_high_fraction,
+            msi_low_fraction=msi_low_fraction,
+        )
+    return compute_msi_from_length_table(
+        source,
+        con=con,
+        min_loci=min_loci,
+        min_locus_depth=min_locus_depth,
+        entropy_unstable_threshold=entropy_unstable_threshold,
+        jensen_shannon_threshold=jensen_shannon_threshold,
+        msi_high_fraction=msi_high_fraction,
+        msi_low_fraction=msi_low_fraction,
+    )
+
+
 __all__ = [
     "STANDARD_VECTOR_SIZE",
     "build_arrow_schema",
+    "compute_msi",
+    "compute_msi_from_length_table",
+    "compute_msi_from_vcf",
+    "compute_tmb",
     "iter_vcf_record_batches",
     "read_vcf",
     "read_vcf_header",

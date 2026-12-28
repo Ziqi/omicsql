@@ -16,6 +16,7 @@ from omicsql.coordinates import (
     verify_vcf_bed_alignment,
 )
 from omicsql.fastq import (
+    DEFAULT_ADAPTER_SEQUENCES,
     FastqQcPolicy,
     FastqRecord,
     PhredEncoding,
@@ -47,8 +48,11 @@ from omicsql.hgvs import (
 from omicsql.models import AuditReport, Finding, Severity, normalize_chrom
 from omicsql.synthetic import (
     SYNTHETIC_GRCH38_CONTIGS,
+    SyntheticVariantSpec,
     build_synthetic_grch38_header,
+    default_oncology_panel_truth_specs,
     generate_synthetic_grch38_vcf,
+    generate_synthetic_truth_suite,
 )
 from omicsql.vcf_header import (
     VcfFieldSpec,
@@ -63,13 +67,26 @@ from omicsql.vcf_norm import (
     decompose_multiallelic_vcf,
     normalize_vcf_variant,
 )
+from omicsql.vcf_qc import (
+    StrandCounts,
+    VcfQcPolicy,
+    audit_vcf_file_qc,
+    audit_vcf_variant_qc,
+    fisher_exact_two_sided_p,
+    fisher_strand_phred,
+    symmetric_odds_ratio,
+)
 
-__version__ = "0.2.1"
+__version__ = "0.3.0.dev0"
 
 _OPTIONAL_DUCKDB_EXPORTS = frozenset(
     {
         "STANDARD_VECTOR_SIZE",
         "build_arrow_schema",
+        "compute_msi",
+        "compute_msi_from_length_table",
+        "compute_msi_from_vcf",
+        "compute_tmb",
         "iter_vcf_record_batches",
         "read_vcf",
         "read_vcf_header",
@@ -87,6 +104,7 @@ def __getattr__(name: str) -> Any:
 
 
 __all__ = [
+    "DEFAULT_ADAPTER_SEQUENCES",
     "GRCH37_CONTIG_LENGTHS",
     "GRCH38_CONTIG_LENGTHS",
     "HG19_UCSC_MITO_LENGTH",
@@ -102,8 +120,11 @@ __all__ = [
     "ParsedHgvs",
     "PhredEncoding",
     "Severity",
+    "StrandCounts",
+    "SyntheticVariantSpec",
     "VcfFieldSpec",
     "VcfHeader",
+    "VcfQcPolicy",
     "__version__",
     "apply_hgvs_to_reference",
     "are_hgvs_equivalent",
@@ -111,15 +132,21 @@ __all__ = [
     "audit_fastq_stream",
     "audit_fastq_text",
     "audit_multiallelic_decomposition",
+    "audit_vcf_file_qc",
+    "audit_vcf_variant_qc",
     "bed_to_1based_closed",
     "build_synthetic_grch38_header",
     "classify_phred_bounds",
     "closed_1based_to_bed",
     "decode_vcf_info_string",
     "decompose_multiallelic_vcf",
+    "default_oncology_panel_truth_specs",
     "detect_phred_encoding",
     "fingerprint_genome_build",
+    "fisher_exact_two_sided_p",
+    "fisher_strand_phred",
     "generate_synthetic_grch38_vcf",
+    "generate_synthetic_truth_suite",
     "intervals_overlap_bed",
     "normalize_chrom",
     "normalize_hgvs_3prime",
@@ -129,6 +156,7 @@ __all__ = [
     "parse_vcf_contig_lengths",
     "parse_vcf_header_lines",
     "reverse_complement",
+    "symmetric_odds_ratio",
     "trim_vcf_alleles",
     "validate_bed_interval",
     "vcf_to_bed",

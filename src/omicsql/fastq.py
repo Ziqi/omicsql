@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import math
 from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
@@ -14,6 +15,13 @@ from omicsql.models import AuditReport, Finding, Severity
 
 _STRICT_DNA = frozenset("ACGTNacgtn")
 _IUPAC_DNA = frozenset("ACGTURYSWKMBDHVNacgturyswkmbdhvn")
+
+# Public Illumina TruSeq, Nextera transposase, and small-RNA 12-mer adapter prefixes.
+DEFAULT_ADAPTER_SEQUENCES: tuple[str, ...] = (
+    "AGATCGGAAGAG",
+    "CTGTCTCTTATA",
+    "TGGAATTCTCGG",
+)
 
 
 class PhredEncoding(str, Enum):
@@ -49,10 +57,19 @@ class FastqQcPolicy:
     max_tracked_read_ids: int = 5_000_000
     allow_ambiguous_when_expected_set: bool = True
     strict_acgtn: bool = True
+    adapter_sequences: tuple[str, ...] = DEFAULT_ADAPTER_SEQUENCES
+    max_adapter_read_ratio: float | None = None
+    expected_gc_range: tuple[float, float] | None = None
 
     @classmethod
     def clinical_illumina(cls) -> FastqQcPolicy:
-        return cls(min_q30_ratio=0.85, min_q20_ratio=0.92, min_read_length=50)
+        return cls(
+            min_q30_ratio=0.85,
+            min_q20_ratio=0.92,
+            min_read_length=50,
+            max_adapter_read_ratio=0.05,
+            expected_gc_range=(0.35, 0.65),
+        )
 
 
 def classify_phred_bounds(min_ord: int | None, max_ord: int | None) -> PhredEncoding:
@@ -111,13 +128,23 @@ def audit_fastq_stream(
 ) -> AuditReport:
     """Stream-audit a FASTQ text stream for structural integrity, Phred encoding, and Q30 thresholds."""
     cfg = policy or FastqQcPolicy()
+    if cfg.expected_gc_range is not None:
+        gc_lo, gc_hi = cfg.expected_gc_range
+        if gc_lo < 0.0 or gc_hi > 1.0 or gc_lo > gc_hi:
+            raise ValueError(f"Invalid expected_gc_range: {cfg.expected_gc_range!r}")
+
     findings: list[Finding] = []
     allowed_bases = _STRICT_DNA if cfg.strict_acgtn else _IUPAC_DNA
+    adapter_motifs = tuple(m.strip().upper() for m in cfg.adapter_sequences if m and m.strip())
+    adapter_hits: dict[str, int] = dict.fromkeys(adapter_motifs, 0)
 
     read_count = 0
     total_bases = 0
     gc_bases = 0
     n_bases = 0
+    adapter_contaminated_reads = 0
+    gc_mean = 0.0
+    gc_m2 = 0.0
     min_read_len: int | None = None
     max_read_len: int | None = None
     min_ord: int | None = None
@@ -278,8 +305,23 @@ def audit_fastq_stream(
             short_read_count += 1
 
         seq_upper = seq.upper()
-        gc_bases += seq_upper.count("G") + seq_upper.count("C")
+        read_gc_bases = seq_upper.count("G") + seq_upper.count("C")
+        gc_bases += read_gc_bases
         n_bases += seq_upper.count("N")
+
+        read_gc = read_gc_bases / rlen
+        delta = read_gc - gc_mean
+        gc_mean += delta / read_count
+        gc_m2 += delta * (read_gc - gc_mean)
+
+        if adapter_motifs:
+            hit_any = False
+            for motif in adapter_motifs:
+                if motif in seq_upper:
+                    adapter_hits[motif] += 1
+                    hit_any = True
+            if hit_any:
+                adapter_contaminated_reads += 1
 
         for ch in qual:
             codepoint = ord(ch)
@@ -504,6 +546,10 @@ def audit_fastq_stream(
 
     n_ratio = (n_bases / total_bases) if total_bases > 0 else 0.0
     gc_ratio = (gc_bases / total_bases) if total_bases > 0 else 0.0
+    adapter_read_ratio = (adapter_contaminated_reads / read_count) if read_count > 0 else 0.0
+    read_gc_std = math.sqrt(gc_m2 / read_count) if read_count > 0 else 0.0
+    gc_shift_from_expected: float | None = None
+
     if n_ratio > cfg.max_n_ratio:
         findings.append(
             Finding(
@@ -515,6 +561,39 @@ def audit_fastq_stream(
                 observed=round(n_ratio, 6),
             )
         )
+
+    if cfg.max_adapter_read_ratio is not None and read_count > 0 and adapter_read_ratio > cfg.max_adapter_read_ratio:
+        findings.append(
+            Finding(
+                code="FASTQ_ADAPTER_CONTAMINATION",
+                severity=Severity.FAIL,
+                message=(
+                    f"Adapter-containing read fraction ({adapter_read_ratio:.4f}) exceeds limit "
+                    f"({cfg.max_adapter_read_ratio:.4f})."
+                ),
+                field="adapter_read_ratio",
+                expected=f"<= {cfg.max_adapter_read_ratio}",
+                observed=round(adapter_read_ratio, 6),
+            )
+        )
+
+    if cfg.expected_gc_range is not None and total_bases > 0:
+        gc_lo, gc_hi = cfg.expected_gc_range
+        gc_shift_from_expected = gc_ratio - ((gc_lo + gc_hi) / 2.0)
+        if gc_ratio < gc_lo or gc_ratio > gc_hi:
+            findings.append(
+                Finding(
+                    code="FASTQ_GC_BIAS_OUT_OF_RANGE",
+                    severity=Severity.FAIL,
+                    message=(
+                        f"GC fraction ({gc_ratio:.4f}) is outside expected bounds "
+                        f"[{gc_lo:.4f}, {gc_hi:.4f}]."
+                    ),
+                    field="gc_ratio",
+                    expected=f"[{gc_lo}, {gc_hi}]",
+                    observed=round(gc_ratio, 6),
+                )
+            )
 
     ok = not any(f.severity is Severity.FAIL for f in findings)
     return AuditReport(
@@ -537,6 +616,12 @@ def audit_fastq_stream(
             "q30_ratio": round(q30_ratio, 6) if q30_ratio is not None else None,
             "mean_phred": round(mean_phred, 4) if mean_phred is not None else None,
             "gc_ratio": round(gc_ratio, 6),
+            "mean_read_gc": round(gc_mean, 6) if read_count > 0 else None,
+            "read_gc_std": round(read_gc_std, 6) if read_count > 0 else None,
+            "gc_shift_from_expected": round(gc_shift_from_expected, 6) if gc_shift_from_expected is not None else None,
+            "adapter_contaminated_reads": adapter_contaminated_reads,
+            "adapter_read_ratio": round(adapter_read_ratio, 6),
+            "adapter_hits_by_motif": {k: v for k, v in adapter_hits.items() if v > 0},
             "n_ratio": round(n_ratio, 6),
             "tracked_read_ids": len(seen_ids),
             "read_id_tracking_capped": read_id_tracking_capped,

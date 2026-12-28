@@ -13,6 +13,7 @@ from omicsql.fastq import FastqQcPolicy, audit_fastq_file
 from omicsql.genome_build import fingerprint_genome_build, parse_vcf_contig_lengths
 from omicsql.hgvs import verify_hgvs_against_reference, verify_vcf_hgvs_equivalence
 from omicsql.vcf_norm import decompose_multiallelic_vcf, normalize_vcf_variant
+from omicsql.vcf_qc import VcfQcPolicy, audit_vcf_file_qc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,13 +57,42 @@ def build_parser() -> argparse.ArgumentParser:
     p_build.add_argument("vcf_path", help="Path to .vcf or .vcf.gz file")
     p_build.add_argument("--expected", choices=["auto", "GRCh37", "GRCh38"], default="auto")
 
-    p_fq = sub.add_parser("fastq", help="Audit FASTQ/FASTQ.GZ Phred encoding and Q30 thresholds")
+    p_fq = sub.add_parser("fastq", help="Audit FASTQ/FASTQ.GZ Phred encoding, Q30, adapter, and GC bias")
     p_fq.add_argument("path", help="Path to .fastq or .fastq.gz file")
     p_fq.add_argument("--expected-encoding", choices=["auto", "phred33", "phred64"], default="phred33")
     p_fq.add_argument("--min-q30", type=float, default=0.80)
     p_fq.add_argument("--min-q20", type=float, default=0.90)
     p_fq.add_argument("--min-length", type=int, default=20)
+    p_fq.add_argument("--max-adapter-ratio", type=float, default=None)
+    p_fq.add_argument("--gc-min", type=float, default=None)
+    p_fq.add_argument("--gc-max", type=float, default=None)
     p_fq.add_argument("--clinical-illumina", action="store_true", help="Apply strict clinical preset (Q30>=0.85)")
+
+    p_vqc = sub.add_parser("vcf-qc", help="Audit VCF/VCF.GZ depth, VAF, Fisher Strand (FS), and SOR bias")
+    p_vqc.add_argument("vcf_path", help="Path to .vcf or .vcf.gz file")
+    p_vqc.add_argument("--preset", choices=["default", "germline", "somatic", "ctdna"], default="default")
+    p_vqc.add_argument("--sample", default=None)
+    p_vqc.add_argument("--min-dp", type=int, default=None)
+    p_vqc.add_argument("--max-fs", type=float, default=None)
+    p_vqc.add_argument("--max-sor", type=float, default=None)
+
+    p_tmb = sub.add_parser("tmb", help="Compute exome/panel TMB (mut/Mb) using optional [duckdb] extra")
+    p_tmb.add_argument("vcf_path", help="Path to .vcf or .vcf.gz file")
+    p_tmb.add_argument("--bed", required=True, help="Capture panel BED file (0-based half-open)")
+    p_tmb.add_argument("--sample", default=None)
+    p_tmb.add_argument("--normal-sample", default=None)
+    p_tmb.add_argument("--min-dp", type=int, default=100)
+    p_tmb.add_argument("--min-vaf", type=float, default=0.05)
+    p_tmb.add_argument("--max-sor", type=float, default=3.0)
+    p_tmb.add_argument("--high-threshold", type=float, default=10.0)
+
+    p_msi = sub.add_parser("msi", help="Compute microsatellite Shannon-entropy MSI using optional [duckdb] extra")
+    p_msi.add_argument("vcf_path", help="Path to .vcf or .vcf.gz file")
+    p_msi.add_argument("--bed", default=None, help="Optional microsatellite loci BED file")
+    p_msi.add_argument("--sample", default=None)
+    p_msi.add_argument("--normal-sample", default=None)
+    p_msi.add_argument("--min-loci", type=int, default=5)
+    p_msi.add_argument("--entropy-threshold", type=float, default=1.5)
 
     return parser
 
@@ -130,15 +160,67 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "build":
         contigs = parse_vcf_contig_lengths(_read_vcf_header_lines(Path(args.vcf_path)))
         report = fingerprint_genome_build(contigs, expected_build=args.expected)
+    elif args.command == "vcf-qc":
+        if args.preset == "germline":
+            vpol = VcfQcPolicy.germline_standard()
+        elif args.preset == "somatic":
+            vpol = VcfQcPolicy.somatic_strict()
+        elif args.preset == "ctdna":
+            vpol = VcfQcPolicy.ctdna_duplex()
+        else:
+            vpol = VcfQcPolicy()
+        vpol = VcfQcPolicy(
+            min_depth=args.min_dp if args.min_dp is not None else vpol.min_depth,
+            min_alt_reads=vpol.min_alt_reads,
+            min_vaf=vpol.min_vaf,
+            max_vaf=vpol.max_vaf,
+            max_fisher_strand=args.max_fs if args.max_fs is not None else vpol.max_fisher_strand,
+            max_sor=args.max_sor if args.max_sor is not None else vpol.max_sor,
+            min_alt_reads_per_strand=vpol.min_alt_reads_per_strand,
+            require_pass_filter=vpol.require_pass_filter,
+        )
+        report = audit_vcf_file_qc(args.vcf_path, policy=vpol, sample=args.sample)
+    elif args.command == "tmb":
+        from omicsql.duckdb import compute_tmb
+
+        report = compute_tmb(
+            args.vcf_path,
+            args.bed,
+            sample=args.sample,
+            normal_sample=args.normal_sample,
+            min_depth=args.min_dp,
+            min_vaf=args.min_vaf,
+            max_sor=args.max_sor,
+            high_tmb_threshold=args.high_threshold,
+        )
+    elif args.command == "msi":
+        from omicsql.duckdb import compute_msi
+
+        report = compute_msi(
+            args.vcf_path,
+            loci_bed=args.bed,
+            sample=args.sample,
+            normal_sample=args.normal_sample,
+            min_loci=args.min_loci,
+            entropy_unstable_threshold=args.entropy_threshold,
+        )
     else:
         if args.clinical_illumina:
             policy = FastqQcPolicy.clinical_illumina()
         else:
+            gc_range = None
+            if args.gc_min is not None or args.gc_max is not None:
+                gc_range = (
+                    0.0 if args.gc_min is None else args.gc_min,
+                    1.0 if args.gc_max is None else args.gc_max,
+                )
             policy = FastqQcPolicy(
                 expected_encoding=args.expected_encoding,
                 min_q30_ratio=args.min_q30,
                 min_q20_ratio=args.min_q20,
                 min_read_length=args.min_length,
+                max_adapter_read_ratio=args.max_adapter_ratio,
+                expected_gc_range=gc_range,
             )
         report = audit_fastq_file(args.path, policy=policy)
 
