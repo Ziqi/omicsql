@@ -20,6 +20,10 @@
   <a href="https://github.com/Ziqi/omicsql/blob/main/README.md">English</a> · 简体中文 · <a href="https://github.com/Ziqi/omicsql/blob/main/SECURITY.md">安全策略</a>
 </p>
 
+<p align="center">
+  <img alt="omicsql 100万行合成 GRCh38 VCF 极速扫描演示 (43.5 ms)" src="https://raw.githubusercontent.com/Ziqi/omicsql/main/assets/omicsql-1m-vcf-hero.svg" width="840" />
+</p>
+
 ## 安装
 
 ```bash
@@ -82,15 +86,17 @@ with tempfile.TemporaryDirectory() as tmp:
 - `omicsql.vcf_norm`：Tan, Abecasis & Kang (2015) Algorithm 1 左对齐与精简归一化，以及多等位拆分时的 `Number=A/R/G` INFO 长度校验和二倍体基因型投影。
 - `omicsql.hgvs`：`g.`、`c.`、`n.`、`m.` 语法检查、3' 右移归一化、串联重复（`ins` 转 `dup`）及左对齐 VCF 与右对齐 HGVS 的单倍型等价校验。
 - `omicsql.genome_build`：依据 VCF `##contig` 主染色体长度识别 GRCh37/hg19 与 GRCh38，拦截混合参考版本的表头、版本不匹配及 UCSC `hg19` 线粒体 `16571 bp` 与 rCRS `16569 bp` 差异。
-- `omicsql.fastq`：流式校验 `.fastq` / `.fastq.gz` 四行结构、依据 ASCII 边界判别 Phred+33 / Phred+64 / Solexa+64 编码及 Q20/Q30 质量阈值校验（内置 `FastqQcPolicy.clinical_illumina()`，`min_q30_ratio=0.85`）。
-- `omicsql.duckdb`（`[duckdb]` 扩展）：按 `2,048` 行 Arrow `RecordBatchReader` 批次流式读取 `.vcf` / `.vcf.gz` 到 DuckDB，支持带类型的 `INFO` 结构体与样本 `FORMAT` 映射（Apple Silicon 上运行 `scripts/bench_1m_grch38.py`，100 万条合成 GRCh38 变异吞吐约 `207k vars/sec`）。
+- `omicsql.fastq`：流式校验 `.fastq` / `.fastq.gz` 四行结构、依据 ASCII 边界判别 Phred+33 / Phred+64 / Solexa+64 编码、Q20/Q30 质量阈值校验（内置 `FastqQcPolicy.clinical_illumina()`）、接头序列前缀检测与 GC 含量区间校验。
+- `omicsql.vcf_qc`：纯标准库双侧 Fisher 精确检验链偏倚（`FS` Phred 分值）、对称优势比（`SOR`）、等位深度/VAF 阈值门禁及体细胞/胚系预设（`omicsql vcf-qc`）。
+- `omicsql.synthetic`：纯合成 GRCh38 VCF/VCF.GZ 基准真值集生成器（零患者数据）。
+- `omicsql.duckdb`（`[duckdb]` 扩展）：按 `2,048` 行 Arrow `RecordBatchReader` 批次流式读取 `.vcf` / `.vcf.gz` 到 DuckDB，支持带类型的 `INFO` 结构体、样本 `FORMAT` 映射以及基于 SQL 的肿瘤突变负荷（`compute_tmb`）与微卫星不稳定性（`compute_msi`）聚合（Apple Silicon 上 `scripts/demo_1m_vcf_hero.py` 向量化扫描 100 万行合成 GRCh38 VCF 耗时 `43.5 ms`，完整类型化 Arrow 流式解析吞吐约 `207k vars/sec`）。
 
 限制与非目标：
 
 - 核心包无第三方运行时依赖（`dependencies = []`），导入顶层模块时不会加载 `duckdb` 或 `pyarrow`。
 - 不内置参考基因组序列、转录本外显子模型或外部变异数据库。`c.` 编码区 HGVS 仅做语法校验；在缺少外部转录本参考模型时，`are_hgvs_equivalent()` 与 `verify_vcf_hgvs_equivalence()` 对 `c.` 坐标返回 `ok=False`。
 - 版本指纹仅覆盖人类主染色体（`GRCh37`/`hg19` 与 `GRCh38`），不提供跨版本坐标转换（liftover）或非人类物种长度表。
-- `v0.2.1` 仅包含 Python/PyArrow 流式 SQL 读取器，不包含 C++ DuckDB 扩展。
+- `v0.3.0` 仅包含 Python/PyArrow 流式 SQL 读取器，不包含 C++ DuckDB 扩展。
 
 ## 学术引用
 
@@ -98,7 +104,7 @@ with tempfile.TemporaryDirectory() as tmp:
 @software{xiao2026omicsql,
   author  = {Xiao, Ziqi},
   title   = {omicsql: Zero-dependency VCF, BED, HGVS, and FASTQ validator with optional DuckDB SQL reader},
-  version = {0.2.1},
+  version = {0.3.0},
   year    = {2026},
   url     = {https://github.com/Ziqi/omicsql}
 }

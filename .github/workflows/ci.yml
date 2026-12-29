@@ -35,7 +35,7 @@ jobs:
         run: |
           python -c "
           import importlib.util, sys, omicsql
-          assert omicsql.__version__ == '0.2.1'
+          assert omicsql.__version__ == '0.3.0'
           assert importlib.util.find_spec('duckdb') is None, 'duckdb must not be installed in bare env'
           assert importlib.util.find_spec('pyarrow') is None, 'pyarrow must not be installed in bare env'
           assert 'duckdb' not in sys.modules

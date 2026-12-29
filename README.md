@@ -20,6 +20,10 @@
   English · <a href="https://github.com/Ziqi/omicsql/blob/main/README.zh-CN.md">简体中文</a> · <a href="https://github.com/Ziqi/omicsql/blob/main/SECURITY.md">Security</a>
 </p>
 
+<p align="center">
+  <img alt="omicsql 1M GRCh38 VCF scan benchmark (43.5 ms)" src="https://raw.githubusercontent.com/Ziqi/omicsql/main/assets/omicsql-1m-vcf-hero.svg" width="840" />
+</p>
+
 ## Install
 
 ```bash
@@ -82,15 +86,17 @@ What `omicsql` checks:
 - `omicsql.vcf_norm`: Tan, Abecasis & Kang (2015) Algorithm 1 left-alignment and parsimony normalization, plus multi-allelic decomposition with `Number=A`, `Number=R`, and `Number=G` INFO cardinality checks and diploid genotype projection.
 - `omicsql.hgvs`: `g.`, `c.`, `n.`, and `m.` DNA syntax checks, 3'-rule right-shift normalization, tandem duplication (`ins` to `dup`), and left-aligned VCF vs 3'-aligned HGVS haplotype equivalence.
 - `omicsql.genome_build`: Human GRCh37/hg19 vs GRCh38 detection from VCF `##contig` primary chromosome lengths, rejecting mixed-build headers and build mismatches (including UCSC `hg19` `chrM=16571` vs rCRS `16569`).
-- `omicsql.fastq`: Streaming `.fastq` and `.fastq.gz` 4-line framing, Phred+33 / Phred+64 / Solexa+64 ASCII-bound classification, and Q20/Q30 threshold checks (`FastqQcPolicy.clinical_illumina()` sets `min_q30_ratio=0.85`).
-- `omicsql.duckdb` (`[duckdb]` extra): Streaming `.vcf` and `.vcf.gz` ingestion into DuckDB via `2,048`-row Arrow `RecordBatchReader` batches with typed `INFO` structs and per-sample `FORMAT` maps (`scripts/bench_1m_grch38.py` measures ~`207k vars/sec` on 1M synthetic GRCh38 variants on Apple Silicon).
+- `omicsql.fastq`: Streaming `.fastq` and `.fastq.gz` 4-line framing, Phred+33 / Phred+64 / Solexa+64 ASCII-bound classification, Q20/Q30 threshold checks (`FastqQcPolicy.clinical_illumina()` sets `min_q30_ratio=0.85`), Illumina/Nextera/BGI adapter prefix detection, and GC-content window checks.
+- `omicsql.vcf_qc`: Pure-stdlib two-sided Fisher's exact strand bias (`FS` Phred-scaled p-value), Symmetric Odds Ratio (`SOR`), allele-depth/VAF gates, and somatic/germline QC presets (`omicsql vcf-qc`).
+- `omicsql.synthetic`: Deterministic synthetic GRCh38 VCF/VCF.GZ truth-set generator (`generate_synthetic_grch38_vcf`, `generate_synthetic_truth_suite`) with zero patient data.
+- `omicsql.duckdb` (`[duckdb]` extra): Streaming `.vcf` and `.vcf.gz` ingestion into DuckDB via `2,048`-row Arrow `RecordBatchReader` batches with typed `INFO` structs, per-sample `FORMAT` maps, and SQL-backed Tumor Mutational Burden (`compute_tmb`) and Microsatellite Instability (`compute_msi`) summaries (`scripts/demo_1m_vcf_hero.py` scans `1,000,000` synthetic GRCh38 VCF rows in `43.5 ms` via DuckDB CSV scan and ~`207k vars/sec` via full typed PyArrow `RecordBatchReader` ingestion on Apple Silicon).
 
 Hard boundaries:
 
 - The core package has `dependencies = []` and never imports `duckdb` or `pyarrow` at top level.
 - No bundled reference genomes, transcript exon models, or external variant databases. Coding `c.` expressions are syntax-checked only; `are_hgvs_equivalent()` and `verify_vcf_hgvs_equivalence()` return `ok=False` for `c.` coordinates because projecting coding coordinates requires an external transcript reference.
 - Assembly fingerprinting covers human primary contigs (`GRCh37`/`hg19` and `GRCh38`) only; it does not perform coordinate liftover or cover non-human builds.
-- Version `0.2.1` ships the Python/PyArrow streaming reader only (no C++ DuckDB extension).
+- Version `0.3.0` ships the Python/PyArrow streaming reader only (no C++ DuckDB extension).
 
 ## Citation
 
@@ -98,7 +104,7 @@ Hard boundaries:
 @software{xiao2026omicsql,
   author  = {Xiao, Ziqi},
   title   = {omicsql: Zero-dependency VCF, BED, HGVS, and FASTQ validator with optional DuckDB SQL reader},
-  version = {0.2.1},
+  version = {0.3.0},
   year    = {2026},
   url     = {https://github.com/Ziqi/omicsql}
 }

@@ -166,7 +166,7 @@ def test_core_import_never_loads_optional_duckdb_or_pyarrow() -> None:
             "-c",
             (
                 "import sys, omicsql, omicsql.cli, omicsql.vcf_header, omicsql.vcf_qc, omicsql.synthetic; "
-                "assert omicsql.__version__ == '0.3.0.dev0'; "
+                "assert omicsql.__version__ == '0.3.0'; "
                 "assert 'duckdb' not in sys.modules, 'duckdb imported eagerly'; "
                 "assert 'pyarrow' not in sys.modules, 'pyarrow imported eagerly'"
             ),

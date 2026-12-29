@@ -77,7 +77,7 @@ from omicsql.vcf_qc import (
     symmetric_odds_ratio,
 )
 
-__version__ = "0.3.0.dev0"
+__version__ = "0.3.0"
 
 _OPTIONAL_DUCKDB_EXPORTS = frozenset(
     {

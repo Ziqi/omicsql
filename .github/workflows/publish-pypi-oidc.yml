@@ -28,7 +28,7 @@ jobs:
           python -m venv .venv-bare
           .venv-bare/bin/python -m pip install --upgrade pip
           .venv-bare/bin/python -m pip install . pytest
-          .venv-bare/bin/python -c "import importlib.util, sys, omicsql; assert omicsql.__version__ == '0.2.1'; assert importlib.util.find_spec('duckdb') is None; assert 'duckdb' not in sys.modules"
+          .venv-bare/bin/python -c "import importlib.util, sys, omicsql; assert omicsql.__version__ == '0.3.0'; assert importlib.util.find_spec('duckdb') is None; assert 'duckdb' not in sys.modules"
           PYTHONDONTWRITEBYTECODE=1 .venv-bare/bin/pytest -q -p no:cacheprovider --assert=plain tests
           rm -rf .venv-bare
 
