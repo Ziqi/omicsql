@@ -139,17 +139,23 @@ def test_cli_coord_hgvs_and_fastq(tmp_path: Path, capsys) -> None:
     assert "VCF_SOR_EXCEEDED" in out_vqc["error_codes"]
 
 
+def _subprocess_src_env() -> dict[str, str]:
+    src_dir = str(ROOT / "src")
+    existing = os.environ.get("PYTHONPATH", "")
+    py_path = f"{src_dir}{os.pathsep}{existing}" if existing else src_dir
+    return {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONPATH": py_path}
+
+
 def test_cli_fastq_utf8_bom_emits_valid_json(tmp_path: Path) -> None:
     """CLI fastq command must emit valid UTF-8 JSON (not UnicodeEncodeError) on BOM FASTQ."""
     bom_fastq = tmp_path / "bom.fastq"
     bom_fastq.write_bytes(b"\xef\xbb\xbf@r1\nACGT\n+\nIIII\n")
-    env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     proc = subprocess.run(
         [sys.executable, "-m", "omicsql.cli", "fastq", str(bom_fastq)],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        env=env,
+        env=_subprocess_src_env(),
     )
     assert proc.returncode == 1
     assert proc.stderr == ""
@@ -174,6 +180,7 @@ def test_core_import_never_loads_optional_duckdb_or_pyarrow() -> None:
         check=True,
         capture_output=True,
         text=True,
+        env=_subprocess_src_env(),
     )
     assert proc.returncode == 0
 
